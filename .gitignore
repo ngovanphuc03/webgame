@@ -1,0 +1,33 @@
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Environment & Secrets (NEVER commit)
+.env
+*.env
+.env.*
+!.env.example
+
+# Stale folders
+mobile-app/
+
+# Temp test logs
+*.log
+npm-debug.log*
+results.txt
+check_results.txt
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Build
+dist/
+build/
