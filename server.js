@@ -169,29 +169,108 @@ setInterval(() => {
 
 
 // --- DATABASE ---
-// MySQL pool (enabled for production). Configure via env vars.
-const dbPool = mysql.createPool({
-    host: process.env.DB_HOST || 'localhost',
-    port: process.env.DB_PORT ? Number(process.env.DB_PORT) : 3306,
-    user: process.env.DB_USER || 'root',
-    password: process.env.DB_PASSWORD || process.env.DB_PASS || '',
-    database: process.env.DB_NAME || 'meono',
-    waitForConnections: true,
-    connectionLimit: 10,
-    queueLimit: 0,
-    // Support TLS for hosted DB providers (Aiven etc.)
-    ssl: process.env.DB_SSL === 'false' ? undefined : { rejectUnauthorized: false },
-    // Important: treat BIGINTs as strings to avoid JS precision loss for Discord IDs
-    supportBigNumbers: true,
-    bigNumberStrings: true
-});
+// MySQL / TiDB Cloud Serverless pool (supports DATABASE_URL / DB_URL or DB_* env vars).
+function buildDbPoolConfig(env = process.env) {
+    let host = env.DB_HOST || 'localhost';
+    let port = env.DB_PORT ? Number(env.DB_PORT) : (host.endsWith('.tidbcloud.com') ? 4000 : 3306);
+    let user = env.DB_USER || 'root';
+    let password = env.DB_PASSWORD || env.DB_PASS || '';
+    let database = env.DB_NAME || 'meono';
+    let uriDisablesSsl = false;
+    let uriRejectUnauthorized;
 
-// --- AUTO-MIGRATE: Add username/avatar columns to wallet ---
+    const rawUrl = (env.DATABASE_URL || env.DB_URL || '').trim();
+    if (rawUrl) {
+        try {
+            const parsed = new URL(rawUrl);
+            host = parsed.hostname || host;
+            port = parsed.port ? Number(parsed.port) : (host.endsWith('.tidbcloud.com') ? 4000 : 3306);
+            if (parsed.username) user = decodeURIComponent(parsed.username);
+            if (parsed.password) password = decodeURIComponent(parsed.password);
+            const pathDb = decodeURIComponent(parsed.pathname.replace(/^\/+/, ''));
+            if (pathDb) database = pathDb;
+
+            const sslParam = (parsed.searchParams.get('ssl') || '').trim();
+            const sslMode = (parsed.searchParams.get('ssl-mode') || '').trim().toUpperCase();
+            if (sslParam === 'false' || sslMode === 'DISABLED') {
+                uriDisablesSsl = true;
+            } else if (sslParam.startsWith('{')) {
+                const parsedSsl = JSON.parse(sslParam);
+                if (typeof parsedSsl.rejectUnauthorized === 'boolean') {
+                    uriRejectUnauthorized = parsedSsl.rejectUnauthorized;
+                }
+            }
+        } catch (err) {
+            console.warn('⚠️ Invalid DATABASE_URL/DB_URL format, falling back to DB_* env vars:', err.message);
+        }
+    }
+
+    const sslDisabled = env.DB_SSL === 'false' || uriDisablesSsl;
+    const rejectUnauthorized = env.DB_SSL_REJECT_UNAUTHORIZED === 'true'
+        ? true
+        : (env.DB_SSL_REJECT_UNAUTHORIZED === 'false'
+            ? false
+            : (uriRejectUnauthorized ?? host.endsWith('.tidbcloud.com')));
+
+    return {
+        host,
+        port,
+        user,
+        password,
+        database,
+        waitForConnections: true,
+        connectionLimit: Number(env.DB_POOL_LIMIT || 10),
+        queueLimit: 0,
+        enableKeepAlive: true,
+        keepAliveInitialDelay: 10000,
+        // Enforce TLS 1.2+ for TiDB Cloud Starter and managed MySQL providers
+        ssl: sslDisabled ? undefined : { minVersion: 'TLSv1.2', rejectUnauthorized },
+        // Important: treat BIGINTs as strings to avoid JS precision loss for Discord IDs
+        supportBigNumbers: true,
+        bigNumberStrings: true
+    };
+}
+
+const dbConfig = buildDbPoolConfig();
+console.log(`🗄️ DB target: ${dbConfig.host}:${dbConfig.port}/${dbConfig.database} (ssl=${dbConfig.ssl ? `on,verify=${dbConfig.ssl.rejectUnauthorized}` : 'off'})`);
+const dbPool = mysql.createPool(dbConfig);
+
+// --- AUTO-MIGRATE: Ensure core & cinema tables exist on fresh MySQL / TiDB databases ---
 (async () => {
     try {
+        await dbPool.execute(`
+            CREATE TABLE IF NOT EXISTS wallet (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                guild_id VARCHAR(64) NOT NULL,
+                user_id VARCHAR(64) NOT NULL,
+                balance BIGINT NOT NULL DEFAULT 0,
+                username VARCHAR(128) DEFAULT '',
+                avatar VARCHAR(512) DEFAULT '',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                UNIQUE KEY uk_guild_user (guild_id, user_id),
+                INDEX idx_user_id (user_id),
+                INDEX idx_guild_id (guild_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        `);
         await dbPool.execute("ALTER TABLE wallet ADD COLUMN username VARCHAR(128) DEFAULT ''").catch(() => { });
         await dbPool.execute("ALTER TABLE wallet ADD COLUMN avatar VARCHAR(512) DEFAULT ''").catch(() => { });
-        console.log('✅ wallet table columns checked (username, avatar)');
+        console.log('✅ wallet table ready (username, avatar checked)');
+
+        // Shared Discord bot leveling table (safe no-op if already created by bot)
+        await dbPool.execute(`
+            CREATE TABLE IF NOT EXISTS leveling (
+                guild_id VARCHAR(64) NOT NULL,
+                user_id VARCHAR(64) NOT NULL,
+                xp BIGINT NOT NULL DEFAULT 0,
+                level INT NOT NULL DEFAULT 0,
+                last_message_ts DOUBLE DEFAULT 0,
+                last_voice_ts DOUBLE DEFAULT 0,
+                PRIMARY KEY (guild_id, user_id),
+                INDEX idx_leveling_rank (guild_id, level DESC, xp DESC)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        `);
+        console.log('✅ leveling table ready');
 
         // --- CREATE TRANSACTIONS TABLE (audit log) ---
         await dbPool.execute(`
@@ -261,7 +340,7 @@ const dbPool = mysql.createPool({
         await dbPool.execute(`
             CREATE TABLE IF NOT EXISTS cinema_watch_history (
                 id INT AUTO_INCREMENT PRIMARY KEY,
-                user_id VARCHAR(64) NOT NULL,
+                user_id VARCHAR(128) NOT NULL,
                 movie_slug VARCHAR(128) NOT NULL,
                 movie_name VARCHAR(255) NOT NULL,
                 poster_url TEXT,
@@ -282,7 +361,7 @@ const dbPool = mysql.createPool({
         await dbPool.execute(`
             CREATE TABLE IF NOT EXISTS cinema_favorites (
                 id INT AUTO_INCREMENT PRIMARY KEY,
-                user_id VARCHAR(64) NOT NULL,
+                user_id VARCHAR(128) NOT NULL,
                 movie_slug VARCHAR(128) NOT NULL,
                 movie_name VARCHAR(255) NOT NULL,
                 poster_url VARCHAR(500) DEFAULT '',
@@ -2702,8 +2781,17 @@ const ALLOWED_CINEMA_SYNC_PREF_KEYS = new Set([
     'subtitleBilingualEnabled',
     'subtitleSecondaryColor',
     'subtitleSecondaryScale',
+    'subtitleSecondaryFontFamily',
+    'subtitleSecondaryFontWeight',
+    'subtitleSecondaryItalic',
+    'subtitleSecondaryTextOpacity',
+    'subtitleSecondaryShadow',
+    'subtitleSecondaryBackgroundMode',
+    'subtitleSecondaryBackgroundOpacity',
+    'subtitleBilingualGap',
     'subtitleBilingualOrder',
     'subtitleLanguagePreference',
+    'subtitleSecondaryLanguagePreference',
     'aspectRatioMode',
     'updatedAtMs'
 ]);
@@ -4415,6 +4503,31 @@ document.getElementById('q').addEventListener('keydown', e => { if (e.key === 'E
 // --- HEALTH CHECK ---
 app.get('/health', (req, res) => {
     res.json({ status: 'ok', uptime: process.uptime(), timestamp: Date.now() });
+});
+
+// --- DATABASE HEALTH CHECK (safe metadata only, never leaks credentials) ---
+app.get('/health/db', async (req, res) => {
+    const start = Date.now();
+    try {
+        await dbPool.execute('SELECT 1');
+        res.json({
+            status: 'ok',
+            db: 'up',
+            host: dbConfig.host,
+            port: dbConfig.port,
+            database: dbConfig.database,
+            latencyMs: Date.now() - start,
+            timestamp: Date.now()
+        });
+    } catch (e) {
+        res.status(503).json({
+            status: 'error',
+            db: 'down',
+            code: e.code || 'DB_ERROR',
+            latencyMs: Date.now() - start,
+            timestamp: Date.now()
+        });
+    }
 });
 
 // --- 404 ERROR PAGE ---
