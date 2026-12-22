@@ -940,6 +940,8 @@ app.get('/auth/discord/callback', discordAuthLimiter, async (req, res) => {
                 await conn.execute('UPDATE wallet SET username=?, avatar=? WHERE guild_id=? AND user_id=?', [displayName, avatarUrl, TARGET_GUILD_ID, id]);
             }
             await conn.commit();
+            // Evict cached avatar proxy entry immediately when user re-authenticates.
+            avatarCache.delete(id);
         } catch (dbErr) {
             if (conn) await conn.rollback().catch(() => { });
             console.error("[Auth] DB Error:", dbErr.message);
@@ -1051,8 +1053,10 @@ app.get('/api/avatar/:userId', async (req, res) => {
             [TARGET_GUILD_ID, userId]
         );
         let avatarUrl = '';
+        let hasStoredAvatar = false;
         if (rows.length && rows[0].avatar) {
             avatarUrl = rows[0].avatar;
+            hasStoredAvatar = true;
         } else {
             const index = Number((BigInt(userId) >> 22n) % 6n);
             avatarUrl = `https://cdn.discordapp.com/embed/avatars/${index}.png`;
@@ -1066,15 +1070,25 @@ app.get('/api/avatar/:userId', async (req, res) => {
         const contentType = imgRes.headers['content-type'] || 'image/png';
         const buffer = Buffer.from(imgRes.data);
 
-        // Store in cache
-        avatarCache.set(userId, { buffer, contentType, cachedAt: Date.now() });
+        // Only cache real DB-backed avatars so newly joined users aren't stuck on default embed PNG for 2h.
+        if (hasStoredAvatar && contentType.startsWith('image/') && !contentType.includes('svg')) {
+            avatarCache.set(userId, { buffer, contentType, cachedAt: Date.now() });
+            res.set('Cache-Control', 'public, max-age=7200');
+        } else {
+            res.set('Cache-Control', 'no-store');
+        }
 
         res.set('Content-Type', contentType);
-        res.set('Cache-Control', 'public, max-age=7200'); // browser cache 2h
         res.send(buffer);
     } catch (e) {
-        // Fallback: serve local default avatar
-        res.redirect('/images/ui/default-avatar.svg');
+        // Redirect to raster Discord embed PNG (not .svg) so Flutter native Image decoders succeed.
+        try {
+            const index = Number((BigInt(userId) >> 22n) % 6n);
+            res.set('Cache-Control', 'no-store');
+            return res.redirect(`https://cdn.discordapp.com/embed/avatars/${index}.png`);
+        } catch (_) {
+            return res.status(404).send('Avatar unavailable');
+        }
     }
 });
 
@@ -1103,8 +1117,11 @@ app.get('/api/me', requireAuth, async (req, res) => {
             } catch (e) { }
         }
 
-        // Always use avatar proxy to bypass CSP/referrer/CORS issues
-        info.avatar = `/api/avatar/${uid}`;
+        // Prefer direct hash-versioned Discord CDN URL so clients bust stale caches automatically;
+        // fall back to backend proxy only when no direct Discord URL is available.
+        if (!info.avatar || !info.avatar.startsWith('https://cdn.discordapp.com/')) {
+            info.avatar = `/api/avatar/${uid}`;
+        }
 
         res.json({ ...info, balance: r.length ? Number(r[0].balance) || 0 : 0 });
     } catch (e) { res.status(500).json({ error: 'DB Error' }); }
